@@ -410,6 +410,108 @@ fn zoom_at(t: f64, dur: f64, zoom: f64) -> f64 {
     if t <= a || dur <= a { 1.0 } else { 1.0 + (zoom / 100.0 - 1.0) * ((t - a) / (dur - a)).min(1.0) }
 }
 
+/// Speak a scene's narration on A1 at `t`; returns the clip and the speech length in seconds.
+fn narrate(s: &mut Session, plan: &Plan, sc: &Scene, t: Tick) -> Result<(Option<u64>, f64)> {
+    let Some(text) = sc.narration.as_deref().filter(|x| !x.trim().is_empty()) else { return Ok((None, 0.0)) };
+    let mut q = json!({"text": text, "time": t.0, "track": "A1"});
+    match sc.voice.as_ref().or(plan.voice.as_ref()) {
+        Some(v) => q["voice"] = json!(v),
+        None if natural_voices() => q["voice"] = json!(NATURAL_VOICE),
+        None => {}
+    }
+    if let Some(pace) = plan.pace {
+        q["pace"] = json!(pace);
+    }
+    if !plan.pronunciations.is_empty() {
+        q["pronunciations"] = json!(plan.pronunciations);
+    }
+    let r = s.execute("tts.create", q)?;
+    Ok((Some(id_of(&r, "clip")?), secs(Tick(r["speechDuration"].as_i64().unwrap_or(0)))))
+}
+
+/// A scene's background on V1 from `t` for `dur`: its media (with a slow push-in) or a colour matte.
+fn place_background(s: &mut Session, plan: &Plan, sc: &Scene, t: Tick, dur: Tick) -> Result<Option<u64>> {
+    let seconds = secs(dur);
+    let (color, media, keep_audio, zoom, sequence) = match &sc.background {
+        Some(Background::Color(c)) => (Some(c.clone()), None, false, 100.0, false),
+        Some(Background::Spec(b)) => (b.color.clone(), b.media.clone(), b.audio, b.zoom.unwrap_or(if b.sequence { 100.0 } else { 105.0 }), b.sequence),
+        None => (None, None, false, 100.0, false),
+    };
+    let bg = match media {
+        Some(path) => {
+            let r = s.execute("file.import", json!({"paths": [path], "imageSequence": sequence}))?;
+            let item = r["items"][0].as_u64().ok_or_else(|| EngineError::Other(format!("{CMD}: could not import `{path}`")))?;
+            let r =
+                s.execute("timeline.place", json!({"item": item, "track": "V1", "time": t.0, "duration": dur.0, "audio": keep_audio, "audioTrack": "A2"}))?;
+            let clip = r["clips"][0].as_u64().or_else(|| r["clip"].as_u64());
+            if let Some(c) = clip
+                && zoom > 100.0
+            {
+                // a slow push-in keeps a still picture alive
+                for (at, scale) in [(t, 100.0), (t + dur, zoom)] {
+                    s.execute("effects.setParam", json!({"clip": c, "effect": "motion", "param": "scale", "value": scale, "time": at.0, "keyframe": true}))?;
+                }
+            }
+            clip
+        }
+        None => {
+            let color = color.or_else(|| plan.style.background.clone()).unwrap_or_else(|| "#101820".into());
+            let r = s.execute("file.newColorMatte", json!({"color": color, "seconds": seconds}))?;
+            let item = id_of(&r, "item")?;
+            let r = s.execute("timeline.place", json!({"item": item, "track": "V1", "time": t.0, "duration": dur.0}))?;
+            r["clips"][0].as_u64().or_else(|| r["clip"].as_u64())
+        }
+    };
+    Ok(bg)
+}
+
+/// Captions for `text` on `track`, timed across the `speech` seconds from `t`; returns how many.
+fn add_captions(s: &mut Session, track: u64, text: &str, t: Tick, speech: f64, rate: filmcraft_time::FrameRate, (w, h): (u32, u32)) -> Result<usize> {
+    let mut captions = 0;
+    // boundaries on whole frames, so neighbouring captions never overlap
+    let fd = rate.frame_duration().0.max(1);
+    let frame = |x: f64| Tick((ticks(x).0 as f64 / fd as f64).round() as i64 * fd);
+    for (line, at, len) in caption_chunks(text, speech, if h > w { CAPTION_WORDS_TALL } else { CAPTION_WORDS }) {
+        let (a, b) = (t + frame(at), t + frame(at + len));
+        if b <= a {
+            continue;
+        }
+        s.execute("captions.add", json!({"track": track, "text": line, "time": a.0, "durationSeconds": secs(b - a)}))?;
+        captions += 1;
+    }
+    Ok(captions)
+}
+
+/// Transitions between the scene backgrounds and the music bed under the whole length `t`; returns warnings.
+fn finish_edit(s: &mut Session, plan: &Plan, backgrounds: &[(Option<u64>, Option<&str>)], fps: f64, t: Tick) -> Result<Vec<String>> {
+    // transitions between scene backgrounds
+    let mut warnings = Vec::new();
+    let frames = ((plan.transition_seconds.unwrap_or(0.5).clamp(0.0, 5.0)) * fps).round().max(1.0) as i64;
+    for (c, own) in backgrounds.iter().skip(1) {
+        let transition = own.or(plan.transition.as_deref()).unwrap_or("cross_dissolve");
+        if transition == "none" {
+            continue;
+        }
+        if let Some(c) = c
+            && let Err(e) = s.execute("sequence.applyVideoTransition", json!({"clip": c, "effect": transition, "frames": frames, "edge": "in"}))
+        {
+            warnings.push(format!("transition: {e}"));
+        }
+    }
+
+    // music bed on A2
+    if let Some(path) = &plan.music {
+        let r = s.execute("file.import", json!({"paths": [path]}))?;
+        if let Some(item) = r["items"][0].as_u64() {
+            let r = s.execute("timeline.place", json!({"item": item, "track": "A2", "audioTrack": "A2", "video": false, "time": 0, "duration": t.0}))?;
+            if let Some(c) = r["clips"][0].as_u64().or_else(|| r["clip"].as_u64()) {
+                s.execute("effects.setParam", json!({"clip": c, "effect": "volume", "param": "level", "value": plan.music_db.unwrap_or(-18.0)}))?;
+            }
+        }
+    }
+    Ok(warnings)
+}
+
 fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let plan_v = p.get("plan").unwrap_or(p);
     let plan: Plan = serde_json::from_value(plan_v.clone()).map_err(|e| bad(CMD, format!("bad plan: {e}")))?;
@@ -444,65 +546,13 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         let mut backgrounds: Vec<(Option<u64>, Option<&str>)> = Vec::new();
         for sc in &plan.scenes {
             // narration first: it sets the scene's length
-            let mut narration = None;
-            let mut speech = 0.0;
-            if let Some(text) = sc.narration.as_deref().filter(|x| !x.trim().is_empty()) {
-                let mut q = json!({"text": text, "time": t.0, "track": "A1"});
-                match sc.voice.as_ref().or(plan.voice.as_ref()) {
-                    Some(v) => q["voice"] = json!(v),
-                    None if natural_voices() => q["voice"] = json!(NATURAL_VOICE),
-                    None => {}
-                }
-                if let Some(pace) = plan.pace {
-                    q["pace"] = json!(pace);
-                }
-                if !plan.pronunciations.is_empty() {
-                    q["pronunciations"] = json!(plan.pronunciations);
-                }
-                let r = s.execute("tts.create", q)?;
-                speech = secs(Tick(r["speechDuration"].as_i64().unwrap_or(0)));
-                narration = Some(id_of(&r, "clip")?);
-            }
+            let (narration, speech) = narrate(s, &plan, sc, t)?;
             let want = sc.seconds.unwrap_or(if narration.is_some() { 0.0 } else { DEFAULT_SCENE });
             let dur = snap(ticks(want.max(speech + if narration.is_some() { NARRATION_PAD } else { 0.0 }).max(MIN_SCENE)));
             let seconds = secs(dur);
 
             // background on V1
-            let (color, media, keep_audio, zoom, sequence) = match &sc.background {
-                Some(Background::Color(c)) => (Some(c.clone()), None, false, 100.0, false),
-                Some(Background::Spec(b)) => (b.color.clone(), b.media.clone(), b.audio, b.zoom.unwrap_or(if b.sequence { 100.0 } else { 105.0 }), b.sequence),
-                None => (None, None, false, 100.0, false),
-            };
-            let bg = match media {
-                Some(path) => {
-                    let r = s.execute("file.import", json!({"paths": [path], "imageSequence": sequence}))?;
-                    let item = r["items"][0].as_u64().ok_or_else(|| EngineError::Other(format!("{CMD}: could not import `{path}`")))?;
-                    let r = s.execute(
-                        "timeline.place",
-                        json!({"item": item, "track": "V1", "time": t.0, "duration": dur.0, "audio": keep_audio, "audioTrack": "A2"}),
-                    )?;
-                    let clip = r["clips"][0].as_u64().or_else(|| r["clip"].as_u64());
-                    if let Some(c) = clip
-                        && zoom > 100.0
-                    {
-                        // a slow push-in keeps a still picture alive
-                        for (at, scale) in [(t, 100.0), (t + dur, zoom)] {
-                            s.execute(
-                                "effects.setParam",
-                                json!({"clip": c, "effect": "motion", "param": "scale", "value": scale, "time": at.0, "keyframe": true}),
-                            )?;
-                        }
-                    }
-                    clip
-                }
-                None => {
-                    let color = color.or_else(|| plan.style.background.clone()).unwrap_or_else(|| "#101820".into());
-                    let r = s.execute("file.newColorMatte", json!({"color": color, "seconds": seconds}))?;
-                    let item = id_of(&r, "item")?;
-                    let r = s.execute("timeline.place", json!({"item": item, "track": "V1", "time": t.0, "duration": dur.0}))?;
-                    r["clips"][0].as_u64().or_else(|| r["clip"].as_u64())
-                }
-            };
+            let bg = place_background(s, &plan, sc, t, dur)?;
             backgrounds.push((bg, sc.transition.as_deref()));
 
             // the picture on V2: slides in over the background, then drifts
@@ -648,51 +698,17 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
             }
 
             // captions from the narration
-            let mut captions = 0;
-            if let (Some(track), Some(text)) = (caption_track, sc.caption.as_deref().or(sc.narration.as_deref())) {
-                // boundaries on whole frames, so neighbouring captions never overlap
-                let fd = rate.frame_duration().0.max(1);
-                let frame = |x: f64| Tick((ticks(x).0 as f64 / fd as f64).round() as i64 * fd);
-                for (line, at, len) in caption_chunks(text, speech, if h > w { CAPTION_WORDS_TALL } else { CAPTION_WORDS }) {
-                    let (a, b) = (t + frame(at), t + frame(at + len));
-                    if b <= a {
-                        continue;
-                    }
-                    s.execute("captions.add", json!({"track": track, "text": line, "time": a.0, "durationSeconds": secs(b - a)}))?;
-                    captions += 1;
-                }
-            }
+            let captions = match (caption_track, sc.caption.as_deref().or(sc.narration.as_deref())) {
+                (Some(track), Some(text)) => add_captions(s, track, text, t, speech, rate, (w, h))?,
+                _ => 0,
+            };
             report.push(
                 json!({"start": t.0, "duration": dur.0, "seconds": seconds, "background": bg, "image": image, "text": text_clip, "narration": narration, "captions": captions}),
             );
             t += dur;
         }
 
-        // transitions between scene backgrounds
-        let mut warnings = Vec::new();
-        let frames = ((plan.transition_seconds.unwrap_or(0.5).clamp(0.0, 5.0)) * fps).round().max(1.0) as i64;
-        for (c, own) in backgrounds.iter().skip(1) {
-            let transition = own.or(plan.transition.as_deref()).unwrap_or("cross_dissolve");
-            if transition == "none" {
-                continue;
-            }
-            if let Some(c) = c
-                && let Err(e) = s.execute("sequence.applyVideoTransition", json!({"clip": c, "effect": transition, "frames": frames, "edge": "in"}))
-            {
-                warnings.push(format!("transition: {e}"));
-            }
-        }
-
-        // music bed on A2
-        if let Some(path) = &plan.music {
-            let r = s.execute("file.import", json!({"paths": [path]}))?;
-            if let Some(item) = r["items"][0].as_u64() {
-                let r = s.execute("timeline.place", json!({"item": item, "track": "A2", "audioTrack": "A2", "video": false, "time": 0, "duration": t.0}))?;
-                if let Some(c) = r["clips"][0].as_u64().or_else(|| r["clip"].as_u64()) {
-                    s.execute("effects.setParam", json!({"clip": c, "effect": "volume", "param": "level", "value": plan.music_db.unwrap_or(-18.0)}))?;
-                }
-            }
-        }
+        let warnings = finish_edit(s, &plan, &backgrounds, fps, t)?;
         s.execute("playhead.set", json!({"time": 0})).ok();
         Ok(json!({"sequence": sequence, "duration": t.0, "seconds": secs(t), "width": w, "height": h, "scenes": report, "warnings": warnings}))
     })
@@ -708,5 +724,6 @@ pub fn commands() -> Vec<CommandSpec> {
         enabled: always,
         run: build,
         journal: true,
+        named: crate::commands::NamedKeys::NONE,
     }]
 }

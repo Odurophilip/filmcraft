@@ -308,6 +308,7 @@ pub fn commands() -> Vec<CommandSpec> {
             enabled: always,
             run: from_prompt,
             journal: false,
+            named: crate::commands::NamedKeys::NONE,
         },
         CommandSpec {
             id: "storyboard.setApiKey",
@@ -318,6 +319,7 @@ pub fn commands() -> Vec<CommandSpec> {
             enabled: always,
             run: set_api_key,
             journal: false,
+            named: crate::commands::NamedKeys::NONE,
         },
     ]
 }
