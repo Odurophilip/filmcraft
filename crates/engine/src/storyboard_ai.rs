@@ -200,7 +200,7 @@ fn call_claude(body: &Value) -> std::result::Result<Value, String> {
     let key = api_key().ok_or("no Anthropic API key")?;
     let headers = [("x-api-key", key.as_str()), ("anthropic-version", "2023-06-01"), ("anthropic-beta", "server-side-fallback-2026-07-01")];
     let (status, text) =
-        filmcraft_speech::models::post_json(API_URL, &headers, &body.to_string(), std::time::Duration::from_secs(300)).map_err(|e| e.to_string())?;
+        filmcraft_tts::download::post_json(API_URL, &headers, &body.to_string(), std::time::Duration::from_secs(300)).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&text).map_err(|_| format!("Claude API returned HTTP {status}"))?;
     if status >= 400 && v.get("error").is_none() {
         return Err(format!("Claude API returned HTTP {status}"));
